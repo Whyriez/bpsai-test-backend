@@ -17,7 +17,7 @@ if IS_PRODUCTION:
     # Production: Gunakan HttpClient
     CHROMA_HOST = os.getenv('CHROMA_HOST', 'localhost')
     CHROMA_PORT = int(os.getenv('CHROMA_PORT', 8000))
-    
+
     client = chromadb.HttpClient(
         host=CHROMA_HOST,
         port=CHROMA_PORT,
@@ -33,13 +33,14 @@ else:
 berita_collection = None
 document_collection = None
 
+
 def get_collections():
     """
     Lazy initialization untuk collections.
     Ini mencegah error jika ChromaDB belum ready saat import.
     """
     global berita_collection, document_collection
-    
+
     if berita_collection is None or document_collection is None:
         try:
             berita_collection = client.get_or_create_collection(
@@ -54,7 +55,7 @@ def get_collections():
         except Exception as e:
             logging.error(f"Failed to initialize ChromaDB collections: {e}")
             raise
-    
+
     return berita_collection, document_collection
 
 
@@ -65,29 +66,49 @@ def get_collections():
 def sync_berita_to_chroma(mapper, connection, target):
     """
     Fungsi ini akan dijalankan setelah insert atau update pada BeritaBps.
-    'target' adalah instance dari BeritaBps yang baru saja disimpan.
+    Target adalah instance dari BeritaBps yang baru saja disimpan.
     """
     logging.info(f"Listener 'sync_berita_to_chroma' terpicu untuk ID: {target.id}")
+
+    # Cek embedding
     if target.embedding is None:
         logging.warning(f"Embedding untuk BeritaBps ID {target.id} kosong, skip sinkronisasi ke Chroma.")
         return
 
     try:
         berita_col, _ = get_collections()
+
+        # Konversi numpy array ke list jika perlu
         embedding_list = target.embedding.tolist() if isinstance(target.embedding, np.ndarray) else target.embedding
 
+        # --- BAGIAN PENTING: Handling Tanggal & Metadata ---
+        # 1. Ambil tahun dengan aman
+        tgl = target.tanggal_rilis
+        year_val = 2025  # Default
+        if isinstance(tgl, str):
+            try:
+                year_val = int(tgl.split('-')[0])
+            except:
+                pass
+        elif hasattr(tgl, 'year'):
+            year_val = int(tgl.year)
+
+        # 2. Upsert ke Chroma (JANGAN ADA 'isi_berita' DISINI)
         berita_col.upsert(
             ids=[str(target.id)],
             embeddings=[embedding_list],
             metadatas=[{
-                "judul": target.judul_berita,
-                "tanggal_rilis": str(target.tanggal_rilis),
-                "year": int(target.tanggal_rilis.year)  # <--- TAMBAHKAN INI (Integer)
+                "judul": target.judul_berita,  # Pastikan ini benar
+                "ringkasan": target.ringkasan,  # Ganti 'isi_berita' jadi 'ringkasan' jika kamu ingin menyimpan teksnya
+                "tanggal_rilis": str(tgl),
+                "year": year_val
             }]
         )
         logging.info(f"Berhasil upsert BeritaBps ID {target.id} ke ChromaDB.")
+
     except Exception as e:
         logging.error(f"Gagal sinkronisasi BeritaBps ID {target.id} ke ChromaDB: {e}")
+
 
 def sync_chunk_to_chroma(mapper, connection, target):
     """
@@ -115,6 +136,7 @@ def sync_chunk_to_chroma(mapper, connection, target):
     except Exception as e:
         logging.error(f"Gagal sinkronisasi DocumentChunk ID {target.id} ke ChromaDB: {e}")
 
+
 def delete_berita_from_chroma(mapper, connection, target):
     """ Dijalankan setelah data BeritaBps dihapus dari PostgreSQL. """
     logging.info(f"Listener 'delete_berita_from_chroma' terpicu untuk ID: {target.id}")
@@ -124,6 +146,7 @@ def delete_berita_from_chroma(mapper, connection, target):
         logging.info(f"Berhasil delete BeritaBps ID {target.id} dari ChromaDB.")
     except Exception as e:
         logging.error(f"Gagal delete BeritaBps ID {target.id} dari ChromaDB: {e}")
+
 
 def delete_chunk_from_chroma(mapper, connection, target):
     """ Dijalankan setelah data DocumentChunk dihapus dari PostgreSQL. """
@@ -142,10 +165,10 @@ def register_db_listeners():
     event.listen(BeritaBps, 'after_insert', sync_berita_to_chroma)
     event.listen(BeritaBps, 'after_update', sync_berita_to_chroma)
     event.listen(BeritaBps, 'after_delete', delete_berita_from_chroma)
-    
+
     # Listener untuk DocumentChunk
     event.listen(DocumentChunk, 'after_insert', sync_chunk_to_chroma)
     event.listen(DocumentChunk, 'after_update', sync_chunk_to_chroma)
     event.listen(DocumentChunk, 'after_delete', delete_chunk_from_chroma)
-    
+
     logging.info("Database listeners untuk sinkronisasi ChromaDB berhasil didaftarkan.")

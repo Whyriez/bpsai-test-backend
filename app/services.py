@@ -20,13 +20,14 @@ from .job_utils import check_job_should_stop
 
 logging.basicConfig(level=logging.INFO)
 
+
 class EmbeddingService:
     def __init__(self):
         self.api_keys = self._load_keys_from_env()
         self.current_key_index = 0
         self.url = None
         self._update_url()
-        
+
         self.cache = TTLCache(maxsize=1000, ttl=3600)
 
     def reload_keys(self):
@@ -48,12 +49,12 @@ class EmbeddingService:
                 break
             keys.append(key_value)
             i += 1
-        
+
         if not keys:
             old_keys_str = os.getenv('GEMINI_API_KEYS', '')
             old_keys_list = [key.strip() for key in old_keys_str.split(',') if key.strip()]
             keys.extend(old_keys_list)
-        
+
         logging.info(f"Loaded {len(keys)} API keys for EmbeddingService")
         return keys
 
@@ -90,29 +91,29 @@ class EmbeddingService:
         if not self.api_keys or not self.url:
             logging.error("Embedding generation failed: No API keys available")
             return None
-        
+
         max_key_attempts = len(self.api_keys)  # ✅ Coba semua keys
         retries_per_key = 2  # ✅ Retry per key dikurangi
         backoff_factor = 2
-        
+
         for key_attempt in range(max_key_attempts):  # ✅ Loop untuk setiap key
             for retry in range(retries_per_key):
                 try:
                     response = requests.post(
                         self.url,
                         json={
-                            'model': 'models/text-embedding-004', 
+                            'model': 'models/text-embedding-004',
                             'content': {'parts': [{'text': text}]}
                         },
                         timeout=30
                     )
-                    
+
                     if response.status_code == 429:
                         logging.warning(f"API key {self.current_key_index} quota exceeded (429). Rotating...")
                         if not self._rotate_key():
                             return None  # Semua keys habis
                         break  # Keluar dari retry loop, coba key berikutnya
-                    
+
                     if response.status_code >= 500:
                         logging.warning(f"Server error {response.status_code}. Retrying...")
                         if retry < retries_per_key - 1:
@@ -124,8 +125,8 @@ class EmbeddingService:
                             if not self._rotate_key():
                                 return None
                             break
-                    
-                    response.raise_for_status() 
+
+                    response.raise_for_status()
                     result = response.json()
                     embedding_values = result.get('embedding', {}).get('values')
 
@@ -135,10 +136,10 @@ class EmbeddingService:
                     else:
                         logging.error("No embedding values in response")
                         return None
-                        
+
                 except requests.exceptions.RequestException as e:
                     logging.error(f"Embedding API request failed: {e}")
-                    
+
                     if retry < retries_per_key - 1:
                         wait_time = backoff_factor ** (retry + 1)
                         logging.warning(f"Retrying in {wait_time} seconds...")
@@ -148,7 +149,7 @@ class EmbeddingService:
                         if not self._rotate_key():
                             return None
                         break
-        
+
         logging.error("All API keys exhausted for embedding generation")
         return None
 
@@ -160,22 +161,22 @@ class GeminiService:
         if not cls._instance:
             cls._instance = super(GeminiService, cls).__new__(cls, *args, **kwargs)
         return cls._instance
-    
+
     def __init__(self):
         if hasattr(self, '_initialized'):
             return
-        
-        self._initialized = True 
-        
+
+        self._initialized = True
+
         logging.info("Initializing GeminiService Singleton...")
         self.api_keys = self._load_keys_from_env()
         self.current_key_index = 0
         self.client = None
-        
+
         if not self.api_keys:
             logging.error("No Gemini API keys found in environment variables")
             return
-        
+
         self._initialize_client()
 
     def reload_keys(self):
@@ -192,13 +193,13 @@ class GeminiService:
         gemini_env_keys = {key: value for key, value in os.environ.items() if key.startswith('GEMINI_API_KEY_')}
         sorted_keys = sorted(gemini_env_keys.items(), key=lambda item: int(item[0].split('_')[-1]))
         keys = [value for key, value in sorted_keys]
-        
+
         # Fallback ke format lama
         if not keys:
             old_keys_str = os.getenv('GEMINI_API_KEYS', '')
             old_keys_list = [key.strip() for key in old_keys_str.split(',') if key.strip()]
             keys.extend(old_keys_list)
-        
+
         logging.info(f"Loaded {len(keys)} API keys for GeminiService")
         return keys
 
@@ -206,7 +207,7 @@ class GeminiService:
         """Dapatkan config untuk key yang sedang digunakan"""
         if self.current_key_index >= len(self.api_keys):
             return None
-            
+
         try:
             alias = f"{self.current_key_index + 1}"
             config = GeminiApiKeyConfig.query.filter_by(key_alias=alias).first()
@@ -221,29 +222,29 @@ class GeminiService:
             self.client = None
             logging.warning("All Gemini API keys have been exhausted.")
             return False
-        
+
         try:
             # Cek dan reset quota status untuk key yang akan digunakan
             key_config = self._get_current_key_config()
             if key_config:
                 key_config.check_and_reset_quota()  # <- TAMBAHKAN INI
-                
+
                 # Skip key yang masih quota exceeded
                 if key_config.quota_exceeded:
                     logging.warning(f"API key {self.current_key_index} still has quota exceeded. Skipping...")
                     return False
-            
+
             current_key = self.api_keys[self.current_key_index]
             self.client = genai.Client(api_key=current_key)
-            
+
             # Update last_used timestamp di database
             if key_config:
                 key_config.last_used = datetime.now(pytz.utc)
                 db.session.commit()
-                
+
             logging.info(f"Gemini Client initialized with API key index: {self.current_key_index}")
             return True
-            
+
         except Exception as e:
             self.client = None
             logging.error(f"Failed to initialize Gemini Client with key index {self.current_key_index}: {e}")
@@ -257,21 +258,21 @@ class GeminiService:
                 current_key_config.mark_quota_exceeded()
         except Exception as e:
             logging.warning(f"Could not mark quota exceeded in database: {e}")
-        
+
         logging.warning(f"API key at index {self.current_key_index} exceeded quota. Rotating to next key.")
         self.current_key_index += 1
-        
+
         return self._initialize_client()  # ✅ Return hasil inisialisasi
 
     def stream_generate_content(self, prompt: str):
         """Stream generate content dari Gemini API."""
         max_attempts = len(self.api_keys)
-        
+
         for attempt in range(max_attempts):
             if not self.client:
                 if not self._initialize_client():
                     raise Exception("All API keys have exceeded their quota")
-            
+
             try:
                 response = self.client.models.generate_content_stream(
                     model='gemini-2.5-flash',
@@ -280,7 +281,7 @@ class GeminiService:
                         thinking_config=types.ThinkingConfig(thinking_budget=0)
                     )
                 )
-                
+
                 # Tandai request sukses
                 try:
                     key_config = self._get_current_key_config()
@@ -288,13 +289,13 @@ class GeminiService:
                         key_config.mark_successful_request()
                 except Exception as db_error:
                     logging.warning(f"Could not mark successful request: {db_error}")
-                
+
                 for chunk in response:
                     if hasattr(chunk, 'text') and chunk.text:
                         yield chunk.text
-                
+
                 return  # Streaming selesai sukses
-                
+
             except Exception as e:
                 # Tandai request gagal
                 try:
@@ -303,42 +304,42 @@ class GeminiService:
                         key_config.mark_failed_request()
                 except Exception as db_error:
                     logging.warning(f"Could not mark failed request: {db_error}")
-                
+
                 error_str = str(e).lower()
-                
+
                 # Deteksi quota/429 error
                 if "429" in str(e) or "quota" in error_str or "resource_exhausted" in error_str:
                     logging.warning(f"Quota exceeded for key {self.current_key_index}: {e}")
                     if not self._rotate_key():
                         raise Exception("All API keys have exceeded their quota")
                     continue  # Retry dengan key baru
-                
+
                 # Deteksi safety filter
                 elif "safety" in error_str or "blocked" in error_str:
                     raise Exception("Content blocked due to safety settings")
-                
+
                 # Error lain
                 else:
                     logging.error(f"Gemini API error: {e}")
                     raise
-        
+
         raise Exception("All API keys have exceeded their quota")
 
     def generate_content(self, prompt: str) -> str | None:
         """Generate content tanpa streaming (synchronous)."""
         max_attempts = len(self.api_keys)
-        
+
         for attempt in range(max_attempts):
             if not self.client:
                 if not self._initialize_client():
                     return None
-            
+
             try:
                 response = self.client.models.generate_content(
                     model='gemini-2.5-flash',
                     contents=prompt
                 )
-                
+
                 # Tandai request sukses
                 try:
                     key_config = self._get_current_key_config()
@@ -346,9 +347,9 @@ class GeminiService:
                         key_config.mark_successful_request()
                 except Exception as db_error:
                     logging.warning(f"Could not mark successful request: {db_error}")
-                
+
                 return response.text
-                
+
             except Exception as e:
                 # Tandai request gagal
                 try:
@@ -357,9 +358,9 @@ class GeminiService:
                         key_config.mark_failed_request()
                 except Exception as db_error:
                     logging.warning(f"Could not mark failed request: {db_error}")
-                
+
                 error_str = str(e).lower()
-                
+
                 if "429" in str(e) or "quota" in error_str or "resource_exhausted" in error_str:
                     logging.warning(f"Quota exceeded for key {self.current_key_index}: {e}")
                     if not self._rotate_key():
@@ -368,7 +369,7 @@ class GeminiService:
                 else:
                     logging.error(f"Error generating content: {e}")
                     return None
-        
+
         return None
 
 
@@ -377,7 +378,7 @@ class RobustTableDetector:
         self.output_dir = current_app.config['PDF_IMAGES_DIRECTORY']
         if not os.path.exists(self.output_dir):
             os.makedirs(self.output_dir)
-            
+
     def _save_page_screenshot(self, page: fitz.Page, base_filename: str, page_num: int) -> str | None:
         try:
             document_specific_dir = os.path.join(self.output_dir, base_filename)
@@ -386,7 +387,7 @@ class RobustTableDetector:
             image_filename = f"page_{page_num}.png"
             output_path = os.path.join(document_specific_dir, image_filename)
             web_accessible_path = f'pdf_images/{base_filename}/{image_filename}'
-            
+
             if os.path.exists(output_path):
                 return web_accessible_path
 
@@ -394,7 +395,7 @@ class RobustTableDetector:
             pix = page.get_pixmap(matrix=matrix)
             pix.save(output_path)
             logging.info(f"Screenshot disimpan di: {output_path}")
-            
+
             return web_accessible_path
         except Exception as e:
             logging.error(f"Gagal menyimpan gambar untuk halaman {page_num}: {e}")
@@ -409,9 +410,9 @@ class RobustTableDetector:
         lines = raw_text.strip().split('\n')
         first_few_lines = '\n'.join(lines[:5]).lower()
         navigation_titles = [
-            r'^\s*daftar\s+isi', r'table\s+of\s+contents', r'^\s*daftar\s+tabel', 
+            r'^\s*daftar\s+isi', r'table\s+of\s+contents', r'^\s*daftar\s+tabel',
             r'list\s+of\s+tables', r'^\s*daftar\s+gambar', r'list\s+of\s+figures',
-            r'^\s*daftar\s+grafik', r'list\s+of\s+graphs', r'^\s*daftar\s+lampiran', 
+            r'^\s*daftar\s+grafik', r'list\s+of\s+graphs', r'^\s*daftar\s+lampiran',
             r'list\s+of\s+appendices'
         ]
         for title_pattern in navigation_titles:
@@ -469,7 +470,7 @@ class RobustTableDetector:
         for page_num, page in enumerate(doc, 1):
             raw_text = page.get_text("text")
             is_table, reason = self._detect_table_page(raw_text, page_num)
-            
+
             content_type = "table" if is_table else "text"
             image_path = None
             if is_table:

@@ -22,6 +22,7 @@ chat_bp = Blueprint('chat', __name__)
 embedding_service = EmbeddingService()
 gemini_service = GeminiService()
 
+
 def send_thinking_status(status, detail=""):
     """Helper untuk mengirim status thinking ke client"""
     return f"data: {json.dumps({'thinking': True, 'status': status, 'detail': detail})}\n\n"
@@ -123,6 +124,8 @@ def get_combined_relevant_results(user_prompt: str, requested_years: list = [], 
             n_results=limit,
             where=berita_where_filter  # Filter diterapkan di level DB
         )
+        current_app.logger.debug("Chroma berita_results ids=%s distances=%s", berita_results.get('ids'),
+                                 berita_results.get('distances'))
 
         # 2. Query DocumentChunk
         # (PDF saat ini belum punya metadata tahun di Chroma, jadi ambil raw dulu)
@@ -130,6 +133,8 @@ def get_combined_relevant_results(user_prompt: str, requested_years: list = [], 
             query_embeddings=[prompt_embedding],
             n_results=limit * 2
         )
+        current_app.logger.debug("Chroma chunk_results ids=%s distances=%s", chunk_results.get('ids'),
+                                 chunk_results.get('distances'))
 
         # Proses Hasil Berita
         if berita_results['ids'][0]:
@@ -174,6 +179,7 @@ def get_combined_relevant_results(user_prompt: str, requested_years: list = [], 
     combined_results.sort(key=lambda x: x[1])
     return combined_results[:limit]
 
+
 @chat_bp.route('/stream', methods=['POST'])
 def stream():
     """
@@ -206,7 +212,7 @@ def stream():
     # --- SAKLAR MANUAL UNTUK DEMO ---
     # Ubah nilai ini ke False untuk menonaktifkan SPK dan menggunakan urutan pencarian vektor standar.
     # Ubah ke True untuk mengaktifkan re-ranking dengan SPK-SAW.
-    DEMO_MODE_USE_SPK = True 
+    DEMO_MODE_USE_SPK = True
     # ------------------------------------
 
     start_time = time.time()
@@ -215,7 +221,8 @@ def stream():
     session_id = data.get('conversation_id')
 
     if not user_prompt or not session_id:
-        return Response(json.dumps({'error': 'Prompt and conversation_id are required'}), status=400, mimetype='application/json')
+        return Response(json.dumps({'error': 'Prompt and conversation_id are required'}), status=400,
+                        mimetype='application/json')
 
     cached_response_text = cache.get(user_prompt)
 
@@ -273,16 +280,16 @@ def stream():
     log_id = log.id
 
     app = current_app._get_current_object()
-    
+
     def generate():
         model_response_buffer = ""
-        
+
         with app.app_context():
             try:
                 # Step 1-2: Analisis & History
-                yield send_thinking_status("searching", 
-                    f"Mencari data {'di ' + specific_doc if specific_doc else ''} "
-                    f"untuk tahun {', '.join(map(str, requested_years)) if requested_years else 'terbaru'}...")
+                yield send_thinking_status("searching",
+                                           f"Mencari data {'di ' + specific_doc if specific_doc else ''} "
+                                           f"untuk tahun {', '.join(map(str, requested_years)) if requested_years else 'terbaru'}...")
                 recent_history_logs = PromptLog.query.filter(
                     PromptLog.session_id == session_id,
                     PromptLog.model_response.isnot(None),
@@ -291,22 +298,74 @@ def stream():
                 ).order_by(PromptLog.id.desc()).limit(4).all()
                 recent_history_logs.reverse()
                 history_context = format_conversation_history(recent_history_logs)
-                
+
                 # Step 3: Pencarian Awal
                 initial_results_with_distance = get_combined_relevant_results(
-                    user_prompt, 
-                    requested_years=requested_years, 
+                    user_prompt,
+                    requested_years=requested_years,
                     specific_document=specific_doc,
                     limit=80
                 )
-                
+
+                # ----------------- DEBUG PRE-SPK (INSERT) -----------------
+                try:
+                    # rekalkulasi expanded_prompt singkat (sama seperti di get_combined_relevant_results)
+                    expanded_prompt = expand_query_with_synonyms(user_prompt, BPS_ACRONYM_DICTIONARY)
+                    if requested_years:
+                        expanded_prompt = expand_query_with_years(expanded_prompt, requested_years)
+
+                    # ringkasan items pre-spk (batasi top 10 untuk kenyamanan)
+                    debug_items = []
+                    for idx, pair in enumerate(initial_results_with_distance[:10]):
+                        item, dist = pair
+                        if isinstance(item, BeritaBps):
+                            debug_items.append({
+                                "rank": idx + 1,
+                                "type": "berita",
+                                "id": item.id,
+                                "title": item.judul_berita,
+                                "tanggal_rilis": item.tanggal_rilis.isoformat(),
+                                "distance": float(dist)
+                            })
+                        else:
+                            debug_items.append({
+                                "rank": idx + 1,
+                                "type": "document_chunk",
+                                "id": str(item.id),
+                                "filename": item.document.filename if getattr(item, "document", None) else None,
+                                "page": getattr(item, "page_number", None),
+                                "distance": float(dist)
+                            })
+
+                    debug_summary = {
+                        "expanded_prompt": expanded_prompt,
+                        "requested_years": requested_years,
+                        "specific_document": specific_doc,
+                        "top_count": len(debug_items),
+                        "items": debug_items
+                    }
+
+                    # 1) Log ke server (file log)
+                    current_app.logger.debug("PRE-SPK SEARCH DEBUG: %s", json.dumps(debug_summary, default=str))
+
+                    # 2) Kirim juga ke client via SSE untuk inspeksi real-time (type 'debug_search')
+                    yield send_thinking_status("debug_search", f"Pre-SPK results (top {len(debug_items)} logged).")
+                    # kirim payload JSON ringkas (client bisa tampilkan di console)
+                    yield f"data: {json.dumps({'debug_pre_spk': debug_summary}, default=str)}\n\n"
+
+                except Exception as e:
+                    current_app.logger.error("Gagal prepare debug pre-spk: %s", str(e))
+                    yield send_thinking_status("debug_search_error", str(e))
+                # ----------------- END DEBUG -----------------
+
                 relevant_items = []
-                
+
                 # Step 4: Ranking (dengan atau tanpa SPK berdasarkan saklar)
                 if initial_results_with_distance:
                     if DEMO_MODE_USE_SPK:
                         # KASUS 1: Menggunakan SPK (SAW)
-                        yield send_thinking_status("ranking", f"Menerapkan SPK-SAW untuk mengurutkan {len(initial_results_with_distance)} hasil...")
+                        yield send_thinking_status("ranking",
+                                                   f"Menerapkan SPK-SAW untuk mengurutkan {len(initial_results_with_distance)} hasil...")
                         relevant_items = rerank_with_dss(initial_results_with_distance, requested_years=requested_years)
                     else:
                         # KASUS 2: Tanpa SPK
@@ -322,7 +381,10 @@ def stream():
                 # Update log dengan data pra-generasi
                 log_to_update = db.session.get(PromptLog, log_id)
                 if log_to_update:
-                    retrieved_ids = [{'type': 'berita', 'id': item.id} if isinstance(item, BeritaBps) else {'type': 'document_chunk', 'id': str(item.id)} for item in relevant_items]
+                    retrieved_ids = [
+                        {'type': 'berita', 'id': item.id} if isinstance(item, BeritaBps) else {'type': 'document_chunk',
+                                                                                               'id': str(item.id)} for
+                        item in relevant_items]
                     log_to_update.found_results = bool(relevant_items)
                     log_to_update.retrieved_news_count = len(relevant_items)
                     log_to_update.retrieved_news_ids = retrieved_ids
@@ -332,15 +394,15 @@ def stream():
                 # Step 6: Generate respons
                 yield send_thinking_status("generating", "Menyusun jawaban...")
                 yield f"data: {json.dumps({'thinking': False})}\n\n"
-                
+
                 # Streaming dari Gemini Service
                 for text_chunk in gemini_service.stream_generate_content(final_prompt):
                     model_response_buffer += text_chunk
                     sse_chunk = json.dumps({"text": text_chunk})
                     yield f"data: {sse_chunk}\n\n"
-                
+
                 yield "data: [DONE]\n\n"
-                
+
             except Exception as e:
                 app.logger.error(f'Error in stream generation: {e}')
                 model_response_buffer = f"Error: {str(e)}"
@@ -356,6 +418,7 @@ def stream():
                     app.logger.info(f'Log updated successfully for log_id: {log_id}')
 
     return Response(generate(), mimetype='text/event-stream')
+
 
 # @chat_bp.route('/stream', methods=['POST'])
 # def stream():
@@ -383,19 +446,19 @@ def stream():
 
 #     # Dapatkan app context SEBELUM generator dimulai
 #     app = current_app._get_current_object()
-    
+
 #     try:
 #         def generate():
 #             nonlocal log_id
 #             model_response_buffer = ""
-            
+
 #             try:
 #                 # Semua operasi database harus dalam app context
 #                 with app.app_context():
 #                     # Step 1: Analisis pertanyaan
 #                     yield send_thinking_status("analyzing", "Menganalisis pertanyaan...")
 #                     time.sleep(0.3)
-                    
+
 #                     # Step 2: Ambil riwayat percakapan
 #                     yield send_thinking_status("history", "Memuat riwayat percakapan...")
 #                     recent_history_logs = PromptLog.query.filter(
@@ -406,17 +469,17 @@ def stream():
 #                     ).order_by(PromptLog.id.desc()).limit(4).all()
 #                     recent_history_logs.reverse()
 #                     history_context = format_conversation_history(recent_history_logs)
-                    
+
 #                     # Step 3: Mencari data relevan
 #                     yield send_thinking_status("searching", "Mencari data statistik relevan...")
 #                     relevant_items = get_combined_relevant_results(user_prompt, limit=10)
-                    
+
 #                     # Step 4: Ranking ulang hasil
 #                     if relevant_items:
 #                         yield send_thinking_status("ranking", f"Mengurutkan {len(relevant_items)} hasil pencarian...")
 #                         items_to_rerank = [(item, dist) for item, dist in relevant_items]
 #                         relevant_items = rerank_with_dss(items_to_rerank)
-                    
+
 #                     # Step 5: Membangun konteks
 #                     yield send_thinking_status("building", "Menyusun konteks jawaban...")
 #                     context = build_context(relevant_items, log.extracted_years)
@@ -439,10 +502,10 @@ def stream():
 #                 # Step 6: Generate respons
 #                 yield send_thinking_status("generating", "Menyusun jawaban...")
 #                 time.sleep(0.3)
-                
+
 #                 # Setelah thinking selesai, kirim marker
 #                 yield f"data: {json.dumps({'thinking': False})}\n\n"
-                
+
 #                 # Mulai streaming respons AI
 #                 for text_chunk in gemini_service.stream_generate_content(final_prompt):
 #                     model_response_buffer += text_chunk
@@ -452,9 +515,9 @@ def stream():
 #                     except GeneratorExit:
 #                         app.logger.info(f"Client disconnected for session {session_id}")
 #                         break
-                
+
 #                 yield "data: [DONE]\n\n"
-                
+
 #             except Exception as e:
 #                 app.logger.error(f'Error in stream generation: {e}')
 #                 error_msg = json.dumps({'error': {'message': str(e)}})
@@ -487,6 +550,7 @@ def update_log_after_streaming(app, log_id, model_response, start_time):
                 current_app.logger.warning(f'Log with id {log_id} not found for updating.')
         except Exception as e:
             current_app.logger.error(f'Error updating log after streaming for log_id {log_id}: {e}')
+
 
 @chat_bp.route('/history/<conversation_id>', methods=['GET'])
 def get_history(conversation_id):
@@ -527,23 +591,23 @@ def get_history(conversation_id):
 
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 20, type=int)
-    
+
     if not conversation_id:
         return jsonify({'error': 'Conversation ID is required'}), 400
 
     try:
         # Hitung total untuk pagination
         total_logs = PromptLog.query.filter_by(session_id=conversation_id).count()
-        
+
         # Ambil data dengan pagination
-        history_logs = PromptLog.query.filter_by(session_id=conversation_id)\
-            .order_by(PromptLog.id.desc())\
-            .offset((page - 1) * per_page)\
-            .limit(per_page)\
+        history_logs = PromptLog.query.filter_by(session_id=conversation_id) \
+            .order_by(PromptLog.id.desc()) \
+            .offset((page - 1) * per_page) \
+            .limit(per_page) \
             .all()
-        
+
         history_logs.reverse()  # Urutkan ascending untuk tampilan
-        
+
         formatted_history = []
         for log in history_logs:
             if log.user_prompt and log.model_response and not log.model_response.lower().startswith('error'):
@@ -551,12 +615,12 @@ def get_history(conversation_id):
                 feedback_type = feedback_record.type if feedback_record else None
 
                 formatted_history.append({
-                    'prompt_log_id': log.id, 
+                    'prompt_log_id': log.id,
                     'user_prompt': log.user_prompt,
                     'model_response': log.model_response,
-                    'has_feedback': feedback_type 
+                    'has_feedback': feedback_type
                 })
-        
+
         return jsonify({
             'messages': formatted_history,
             'pagination': {
@@ -569,7 +633,7 @@ def get_history(conversation_id):
     except Exception as e:
         current_app.logger.error(f'Error fetching history for {conversation_id}: {e}')
         return jsonify({'error': 'Gagal mengambil riwayat percakapan.'}), 500
-    
+
 
 def sanitize_filename(filename):
     """Membersihkan string agar menjadi nama file yang valid."""
@@ -579,6 +643,7 @@ def sanitize_filename(filename):
     filename = filename.strip().replace(' ', '_')
     # Batasi panjangnya untuk menghindari masalah
     return filename[:100]
+
 
 @chat_bp.route('/export/excel', methods=['POST'])
 def export_to_excel():
@@ -626,20 +691,20 @@ def export_to_excel():
 
     try:
         lines = markdown_table.strip().split('\n')
-        
+
         # Ekstrak header dan baris data
         header_line = lines[0]
-        separator_line = lines[1] # Garis pemisah seperti |---|---|
+        separator_line = lines[1]  # Garis pemisah seperti |---|---|
         data_lines = lines[2:]
 
         # Bersihkan header
         headers = [h.strip() for h in header_line.split('|') if h.strip()]
-        
+
         # Bersihkan baris data
         data_rows = []
         for line in data_lines:
             row = [d.strip() for d in line.split('|') if d.strip()]
-            if row: # Pastikan baris tidak kosong
+            if row:  # Pastikan baris tidak kosong
                 data_rows.append(row)
 
         # Buat DataFrame pandas
@@ -649,7 +714,7 @@ def export_to_excel():
         output = io.BytesIO()
         writer = pd.ExcelWriter(output, engine='openpyxl')
         df.to_excel(writer, index=False, sheet_name='Data Ekspor')
-        writer.close() # Ganti writer.save() dengan writer.close() untuk versi pandas yang lebih baru
+        writer.close()  # Ganti writer.save() dengan writer.close() untuk versi pandas yang lebih baru
         output.seek(0)
 
         safe_filename = sanitize_filename(title)
